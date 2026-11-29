@@ -1,17 +1,7 @@
-"""
-PricePulse — Adaptive Dynamic Pricing & Revenue Optimization (Module 1–3 MVP)
-=============================================================================
-Internship Minor Project | Industry: E-Commerce / Retail | Live via Streamlit
-
-Strictly aligned with Modules 1–3:
-- Module 1: Python fundamentals, functions, control flow, data structures, GitHub-ready layout
-- Module 2: NumPy, Pandas, Matplotlib, Seaborn (data cleaning, EDA, business insights)
-- Module 3: Scikit-Learn (Linear Regression, Decision Tree Regression, Logistic Regression,
-            K-Means Clustering, StandardScaler, train_test_split, MAE, R², Accuracy,
-            Confusion Matrix, Classification Report)
-"""
+"""PricePulse Pro: an interactive pricing and demand-monitoring demo."""
 
 import matplotlib
+
 matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
@@ -20,37 +10,41 @@ import pandas as pd
 import seaborn as sns
 import streamlit as st
 from sklearn.cluster import KMeans
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
     accuracy_score,
-    classification_report,
     confusion_matrix,
     mean_absolute_error,
+    mean_squared_error,
     r2_score,
 )
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeRegressor, plot_tree
+from sklearn.tree import DecisionTreeRegressor
 
-# ---------------------------------------------------------------------------
-# Page Configuration & Styling
-# ---------------------------------------------------------------------------
+try:
+    from xgboost import XGBRegressor
+
+    HAS_XGBOOST = True
+except ImportError:
+    HAS_XGBOOST = False
+
+
 st.set_page_config(
-    page_title="PricePulse | Dynamic Pricing Engine (MVP)",
-    page_icon="📈",
+    page_title="PricePulse Pro | AI Dynamic Pricing Engine",
+    page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
 sns.set_theme(style="whitegrid", palette="deep")
 
-# Module 1: Core Data Structures (Tuples, Lists, Dictionaries, Sets)
-PRODUCT_CATEGORIES = ("Electronics", "Fashion", "Home & Kitchen", "Beauty", "Sports")
+CATEGORIES = ("Electronics", "Fashion", "Home & Kitchen", "Beauty", "Sports")
 REGIONS = ("North", "South", "East", "West")
-CUSTOMER_SEGMENTS = ("Budget", "Regular", "Premium")
+SEGMENTS = ("Budget", "Regular", "Premium")
 
-CATEGORY_BASE_PRICE_RANGES = {
+BASE_PRICE_RANGE = {
     "Electronics": (120.0, 650.0),
     "Fashion": (25.0, 180.0),
     "Home & Kitchen": (35.0, 260.0),
@@ -58,11 +52,15 @@ CATEGORY_BASE_PRICE_RANGES = {
     "Sports": (30.0, 240.0),
 }
 
-SEGMENT_MULTIPLIERS = {
-    "Budget": 0.94,
-    "Regular": 1.00,
-    "Premium": 1.08,
+ELASTICITY = {
+    "Electronics": 1.35,
+    "Fashion": 1.65,
+    "Home & Kitchen": 1.25,
+    "Beauty": 1.15,
+    "Sports": 1.45,
 }
+
+SEGMENT_PRICE_MULTIPLIER = {"Budget": 0.94, "Regular": 1.00, "Premium": 1.08}
 
 NUMERIC_FEATURES = [
     "base_price",
@@ -73,724 +71,1042 @@ NUMERIC_FEATURES = [
     "seasonal_index",
 ]
 
+RL_ACTIONS = (-0.10, -0.05, 0.00, 0.05, 0.10)
+RL_ACTION_NAMES = ("-10%", "-5%", "0% (Hold)", "+5%", "+10%")
 
-# ---------------------------------------------------------------------------
-# Module 1 & 2: Synthetic E-Commerce Dataset Generator & Preprocessing
-# ---------------------------------------------------------------------------
+
 @st.cache_data
-def generate_ecommerce_data(n_rows: int = 1200, seed: int = 42) -> pd.DataFrame:
-    """Generate a realistic e-commerce dynamic pricing dataset with ~2% missing values."""
+def make_demo_data(row_count=1500, seed=42):
     rng = np.random.default_rng(seed)
 
-    categories = rng.choice(PRODUCT_CATEGORIES, size=n_rows, p=[0.24, 0.22, 0.20, 0.18, 0.16])
-    regions = rng.choice(REGIONS, size=n_rows, p=[0.28, 0.26, 0.24, 0.22])
-    segments = rng.choice(CUSTOMER_SEGMENTS, size=n_rows, p=[0.30, 0.48, 0.22])
+    categories = rng.choice(CATEGORIES, row_count, p=[0.24, 0.22, 0.20, 0.18, 0.16])
+    regions = rng.choice(REGIONS, row_count, p=[0.28, 0.26, 0.24, 0.22])
+    segments = rng.choice(SEGMENTS, row_count, p=[0.30, 0.48, 0.22])
 
-    base_prices = np.array(
-        [
-            rng.uniform(*CATEGORY_BASE_PRICE_RANGES[cat])
-            for cat in categories
-        ]
+    base_price = np.array([rng.uniform(*BASE_PRICE_RANGE[item]) for item in categories])
+    competitor_price = np.clip(
+        base_price * rng.normal(1.0, 0.08, row_count),
+        10.0,
+        None,
     )
-    competitor_prices = base_prices * rng.normal(1.0, 0.08, size=n_rows)
-    competitor_prices = np.clip(competitor_prices, 10.0, None)
+    inventory = rng.integers(5, 320, row_count).astype(float)
+    season = np.round(rng.uniform(0.75, 1.45, row_count), 2)
 
-    inventory_levels = rng.integers(5, 320, size=n_rows).astype(float)
-    seasonal_index = np.round(rng.uniform(0.75, 1.45, size=n_rows), 2)
-
-    # Click events and historical orders driven by seasonality and segment
-    click_events = (
-        rng.poisson(lam=140, size=n_rows) * seasonal_index
-        + rng.normal(0, 25, size=n_rows)
-    )
-    click_events = np.clip(click_events, 15, 600).astype(float)
-
-    historical_orders = np.clip(
-        (click_events * rng.uniform(0.08, 0.22, size=n_rows)).astype(int),
+    clicks = np.clip(
+        rng.poisson(145, row_count) * season + rng.normal(0, 24, row_count),
+        15,
+        600,
+    ).astype(float)
+    orders = np.clip(
+        (clicks * rng.uniform(0.08, 0.22, row_count)).astype(int),
         1,
         150,
     ).astype(float)
 
-    # Demand score (0–100 scale)
     demand_score = np.clip(
-        (click_events / 6.0) * 0.55 + (historical_orders / 1.5) * 0.30 + seasonal_index * 12.0,
+        (clicks / 6.0) * 0.55
+        + (orders / 1.5) * 0.30
+        + season * 12.0,
         5.0,
         100.0,
     )
 
-    # Flash-sale / stockout risk flag (binary target for Logistic Regression)
     spike_signal = (
-        (click_events > 220).astype(int)
-        + (inventory_levels < 65).astype(int)
-        + (seasonal_index > 1.20).astype(int)
-        + (historical_orders > 38).astype(int)
+        (clicks > 220).astype(int)
+        + (inventory < 65).astype(int)
+        + (season > 1.20).astype(int)
+        + (orders > 38).astype(int)
     )
-    flash_sale_prob = 1.0 / (1.0 + np.exp(-(1.35 * spike_signal - 2.35)))
-    flash_sale_flag = (rng.random(n_rows) < flash_sale_prob).astype(int)
+    sale_probability = 1.0 / (1.0 + np.exp(-(1.35 * spike_signal - 2.35)))
+    flash_sale = (rng.random(row_count) < sale_probability).astype(int)
 
-    # Optimal dynamic price (continuous target for Linear & Decision Tree Regression)
-    seg_mult = np.array([SEGMENT_MULTIPLIERS[s] for s in segments])
-    scarcity_adj = np.where(inventory_levels < 50, 1.09, np.where(inventory_levels > 240, 0.92, 1.00))
-    flash_adj = np.where(flash_sale_flag == 1, 1.06, 1.00)
+    segment_multiplier = np.array([SEGMENT_PRICE_MULTIPLIER[item] for item in segments])
+    scarcity_multiplier = np.where(
+        inventory < 50,
+        1.09,
+        np.where(inventory > 240, 0.92, 1.00),
+    )
+    sale_multiplier = np.where(flash_sale == 1, 1.06, 1.00)
 
     optimal_price = (
-        0.58 * base_prices
-        + 0.34 * competitor_prices
-        + 0.08 * click_events
-        + 0.14 * historical_orders
-        - 0.05 * inventory_levels
-        + 14.0 * (seasonal_index - 1.0)
-    ) * seg_mult * scarcity_adj * flash_adj + rng.normal(0, 4.5, size=n_rows)
+        0.58 * base_price
+        + 0.34 * competitor_price
+        + 0.07 * clicks
+        + 0.12 * orders
+        - 0.05 * inventory
+        + 15.0 * (season - 1.0)
+    )
+    optimal_price = (
+        optimal_price
+        * segment_multiplier
+        * scarcity_multiplier
+        * sale_multiplier
+        + rng.normal(0, 3.8, row_count)
+    )
     optimal_price = np.round(np.clip(optimal_price, 10.0, None), 2)
 
-    unit_cost = base_prices * rng.uniform(0.52, 0.68, size=n_rows)
-    revenue = np.round(optimal_price * historical_orders, 2)
-    profit_margin = np.round(((optimal_price - unit_cost) / optimal_price) * 100.0, 2)
+    unit_cost = base_price * rng.uniform(0.52, 0.66, row_count)
 
-    df = pd.DataFrame(
+    data = pd.DataFrame(
         {
-            "sku_id": [f"SKU-{10000 + i}" for i in range(n_rows)],
+            "sku_id": [f"SKU-{30000 + i}" for i in range(row_count)],
             "product_category": categories,
             "region": regions,
             "customer_segment": segments,
-            "base_price": np.round(base_prices, 2),
-            "competitor_price": np.round(competitor_prices, 2),
-            "inventory_level": inventory_levels,
-            "click_events": np.round(click_events, 0),
-            "historical_orders": historical_orders,
-            "seasonal_index": seasonal_index,
+            "base_price": np.round(base_price, 2),
+            "competitor_price": np.round(competitor_price, 2),
+            "inventory_level": inventory,
+            "click_events": np.round(clicks, 0),
+            "historical_orders": orders,
+            "seasonal_index": season,
             "demand_score": np.round(demand_score, 1),
-            "flash_sale_flag": flash_sale_flag,
+            "flash_sale_flag": flash_sale,
             "optimal_price": optimal_price,
-            "revenue": revenue,
-            "profit_margin_pct": profit_margin,
+            "revenue": np.round(optimal_price * orders, 2),
+            "static_revenue": np.round(base_price * orders * 0.90, 2),
+            "profit_margin_pct": np.round(
+                ((optimal_price - unit_cost) / optimal_price) * 100.0,
+                2,
+            ),
         }
     )
 
-    # Inject ~2% realistic missing values to demonstrate Module 2 cleaning
-    for col in ("competitor_price", "inventory_level", "click_events", "region"):
-        missing_idx = rng.choice(df.index, size=int(0.02 * n_rows), replace=False)
-        df.loc[missing_idx, col] = np.nan
+    for column in ("competitor_price", "inventory_level", "click_events", "region"):
+        missing_rows = rng.choice(data.index, int(0.02 * row_count), replace=False)
+        data.loc[missing_rows, column] = np.nan
 
-    return df
-
-
-def clean_dataset(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Handle missing values using median (numeric) and mode (categorical) imputation."""
-    df = raw_df.copy()
-    missing_before = df.isnull().sum().to_dict()
-
-    for col in df.columns:
-        if df[col].isnull().any():
-            if pd.api.types.is_numeric_dtype(df[col]):
-                df[col] = df[col].fillna(df[col].median())
-            else:
-                df[col] = df[col].fillna(df[col].mode()[0])
-
-    # Recompute derived fields cleanly if needed
-    if {"optimal_price", "historical_orders"}.issubset(df.columns):
-        df["revenue"] = np.round(df["optimal_price"] * df["historical_orders"], 2)
-
-    missing_after = df.isnull().sum().to_dict()
-    report = {
-        "total_missing_before": int(sum(missing_before.values())),
-        "total_missing_after": int(sum(missing_after.values())),
-        "missing_by_column": {k: int(v) for k, v in missing_before.items() if v > 0},
-    }
-    return df, report
+    return data
 
 
-def apply_pricing_rules(
-    ml_price: float,
-    base_price: float,
-    competitor_price: float,
-    inventory_level: int,
-    flash_sale_prob: float,
-) -> dict:
-    """
-    Module 1 business rule engine:
-    Combines ML prediction with inventory guards, flash-sale multipliers,
-    and competitor price boundaries.
-    """
-    adjusted_price = ml_price
-    reasons = []
+def prepare_data(raw):
+    data = raw.copy()
 
-    # Rule 1: Inventory scarcity or excess clearance
-    if inventory_level < 35:
-        adjusted_price *= 1.07
-        reasons.append("Low inventory (<35 units): +7% scarcity protection")
-    elif inventory_level > 250:
-        adjusted_price *= 0.93
-        reasons.append("High inventory (>250 units): -7% clearance discount")
-    else:
-        reasons.append("Inventory healthy (35–250 units): no stock adjustment")
+    for column in data.columns:
+        if not data[column].isna().any():
+            continue
+        if pd.api.types.is_numeric_dtype(data[column]):
+            data[column] = data[column].fillna(data[column].median())
+        else:
+            data[column] = data[column].fillna(data[column].mode().iloc[0])
 
-    # Rule 2: Flash-sale / surge probability multiplier
-    if flash_sale_prob >= 0.65:
-        adjusted_price *= 1.05
-        reasons.append(f"High demand spike probability ({flash_sale_prob:.0%}): +5% surge multiplier")
-    elif flash_sale_prob <= 0.25:
-        reasons.append(f"Stable demand ({flash_sale_prob:.0%} spike risk): standard pricing")
-    else:
-        reasons.append(f"Moderate demand activity ({flash_sale_prob:.0%} spike risk): monitor closely")
+    data["price_gap_ratio"] = np.round(
+        data["competitor_price"] / data["base_price"].clip(lower=1.0),
+        3,
+    )
+    data["clicks_per_stock"] = np.round(
+        data["click_events"] / data["inventory_level"].clip(lower=1.0),
+        3,
+    )
+    data["conversion_rate"] = np.round(
+        data["historical_orders"] / data["click_events"].clip(lower=1.0),
+        3,
+    )
 
-    # Rule 3: Competitor price guardrail (stay within ±15% of competitor & above 75% of base)
-    lower_bound = max(base_price * 0.75, competitor_price * 0.85)
-    upper_bound = competitor_price * 1.15
-    final_price = float(np.clip(adjusted_price, lower_bound, upper_bound))
+    if "revenue" not in data:
+        data["revenue"] = np.round(data["optimal_price"] * data["historical_orders"], 2)
+    if "static_revenue" not in data:
+        data["static_revenue"] = np.round(data["base_price"] * data["historical_orders"] * 0.90, 2)
+    if "sku_id" not in data:
+        data["sku_id"] = [f"UP-{i:05d}" for i in range(len(data))]
 
-    if final_price != adjusted_price:
-        reasons.append(
-            f"Competitor guardrail applied (bounded to ${lower_bound:.2f}–${upper_bound:.2f})"
-        )
-
-    uplift_pct = ((final_price - base_price) / base_price) * 100.0 if base_price > 0 else 0.0
-
-    return {
-        "final_price": round(final_price, 2),
-        "uplift_pct": round(uplift_pct, 2),
-        "lower_bound": round(lower_bound, 2),
-        "upper_bound": round(upper_bound, 2),
-        "reasons": reasons,
-    }
+    return data
 
 
-# ---------------------------------------------------------------------------
-# Module 3: Model Training Pipeline (Cached for Fast Streamlit Interaction)
-# ---------------------------------------------------------------------------
 @st.cache_resource
-def train_ml_models(
-    _df: pd.DataFrame,
-    data_signature: tuple[int, float],
-    test_size: float = 0.20,
-    tree_max_depth: int = 5,
-    log_max_iter: int = 500,
-    n_clusters: int = 4,
-    n_init: int = 10,
-) -> dict:
-    """Train Linear Regression, Decision Tree Regression, Logistic Regression, and K-Means."""
-    df = _df
-    # Feature engineering: encode categorical columns as numeric floats
-    feature_cols = NUMERIC_FEATURES + ["product_category", "customer_segment"]
-    X_encoded = pd.get_dummies(df[feature_cols], drop_first=True, dtype=float)
-    feature_names = list(X_encoded.columns)
+def train_models(
+    data,
+    data_signature,
+    test_size=0.20,
+    rf_trees=120,
+    boost_estimators=150,
+    boost_learning_rate=0.08,
+    cluster_count=4,
+):
+    engineered = NUMERIC_FEATURES + [
+        "price_gap_ratio",
+        "clicks_per_stock",
+        "conversion_rate",
+    ]
+    feature_columns = engineered + ["product_category", "customer_segment"]
+    features = pd.get_dummies(
+        data[feature_columns],
+        drop_first=True,
+        dtype=float,
+    )
+    feature_names = features.columns.tolist()
 
-    # --- Regression Target: optimal_price ---
-    y_reg = df["optimal_price"]
-    X_train_r, X_test_r, y_train_r, y_test_r = train_test_split(
-        X_encoded, y_reg, test_size=test_size, random_state=42
+    train_x, test_x, train_y, test_y = train_test_split(
+        features,
+        data["optimal_price"],
+        test_size=test_size,
+        random_state=42,
     )
 
-    reg_scaler = StandardScaler()
-    X_train_r_scaled = reg_scaler.fit_transform(X_train_r)
-    X_test_r_scaled = reg_scaler.transform(X_test_r)
+    scaler = StandardScaler()
+    train_scaled = scaler.fit_transform(train_x)
+    test_scaled = scaler.transform(test_x)
 
-    # 1. Linear Regression
-    lin_reg = LinearRegression()
-    lin_reg.fit(X_train_r_scaled, y_train_r)
-    lin_train_pred = lin_reg.predict(X_train_r_scaled)
-    lin_test_pred = lin_reg.predict(X_test_r_scaled)
+    linear = LinearRegression()
+    linear.fit(train_scaled, train_y)
 
-    # 2. Decision Tree Regression
-    dt_reg = DecisionTreeRegressor(max_depth=tree_max_depth, random_state=42)
-    dt_reg.fit(X_train_r, y_train_r)
-    dt_train_pred = dt_reg.predict(X_train_r)
-    dt_test_pred = dt_reg.predict(X_test_r)
+    tree = DecisionTreeRegressor(max_depth=6, random_state=42)
+    tree.fit(train_x, train_y)
 
-    # --- Classification Target: flash_sale_flag ---
-    y_clf = df["flash_sale_flag"]
-    X_train_c, X_test_c, y_train_c, y_test_c = train_test_split(
-        X_encoded, y_clf, test_size=test_size, random_state=42, stratify=y_clf
+    forest = RandomForestRegressor(
+        n_estimators=rf_trees,
+        max_depth=12,
+        min_samples_leaf=2,
+        random_state=42,
+        n_jobs=-1,
     )
+    forest.fit(train_x, train_y)
 
-    clf_scaler = StandardScaler()
-    X_train_c_scaled = clf_scaler.fit_transform(X_train_c)
-    X_test_c_scaled = clf_scaler.transform(X_test_c)
+    if HAS_XGBOOST:
+        boosted = XGBRegressor(
+            n_estimators=boost_estimators,
+            learning_rate=boost_learning_rate,
+            max_depth=5,
+            subsample=0.85,
+            colsample_bytree=0.85,
+            random_state=42,
+            objective="reg:squarederror",
+        )
+        boost_name = "XGBoost Regressor"
+    else:
+        boosted = HistGradientBoostingRegressor(
+            max_iter=boost_estimators,
+            learning_rate=boost_learning_rate,
+            max_depth=5,
+            random_state=42,
+        )
+        boost_name = "Gradient Boosting (XGBoost fallback)"
 
-    # 3. Logistic Regression
-    log_reg = LogisticRegression(max_iter=log_max_iter, random_state=42)
-    log_reg.fit(X_train_c_scaled, y_train_c)
-    log_pred = log_reg.predict(X_test_c_scaled)
-    log_proba = log_reg.predict_proba(X_test_c_scaled)[:, 1]
+    boosted.fit(train_x, train_y)
 
-    # --- Unsupervised Learning: K-Means Clustering ---
-    cluster_features = ["base_price", "inventory_level", "click_events", "historical_orders", "seasonal_index"]
-    km_scaler = StandardScaler()
-    X_cluster_scaled = km_scaler.fit_transform(df[cluster_features])
+    predictions = {
+        "Linear Regression": linear.predict(test_scaled),
+        "Decision Tree": tree.predict(test_x),
+        "Random Forest": forest.predict(test_x),
+        boost_name: boosted.predict(test_x),
+    }
 
-    kmeans = KMeans(n_clusters=n_clusters, n_init=n_init, random_state=42)
-    kmeans.fit(X_cluster_scaled)
+    leaderboard = []
+    for name, predicted in predictions.items():
+        leaderboard.append(
+            {
+                "Model": name,
+                "MAE": round(mean_absolute_error(test_y, predicted), 2),
+                "RMSE": round(np.sqrt(mean_squared_error(test_y, predicted)), 2),
+                "R2": round(r2_score(test_y, predicted), 4),
+            }
+        )
+    leaderboard = pd.DataFrame(leaderboard).sort_values("MAE")
+
+    train_cx, test_cx, train_cy, test_cy = train_test_split(
+        features,
+        data["flash_sale_flag"],
+        test_size=test_size,
+        random_state=42,
+        stratify=data["flash_sale_flag"],
+    )
+    classifier_scaler = StandardScaler()
+    train_cx = classifier_scaler.fit_transform(train_cx)
+    test_cx = classifier_scaler.transform(test_cx)
+
+    classifier = LogisticRegression(max_iter=600, random_state=42)
+    classifier.fit(train_cx, train_cy)
+    classifier_predictions = classifier.predict(test_cx)
+
+    cluster_columns = [
+        "base_price",
+        "inventory_level",
+        "click_events",
+        "historical_orders",
+        "seasonal_index",
+    ]
+    cluster_scaler = StandardScaler()
+    cluster_input = cluster_scaler.fit_transform(data[cluster_columns])
+    clusterer = KMeans(n_clusters=cluster_count, n_init=10, random_state=42)
+    clusterer.fit(cluster_input)
+
+    forest_importance = pd.Series(
+        forest.feature_importances_,
+        index=feature_names,
+    ).sort_values(ascending=False)
+
+    if hasattr(boosted, "feature_importances_"):
+        boost_importance = pd.Series(
+            boosted.feature_importances_,
+            index=feature_names,
+        ).sort_values(ascending=False)
+    else:
+        boost_importance = forest_importance
 
     return {
         "feature_names": feature_names,
-        "cluster_features": cluster_features,
-        "reg_scaler": reg_scaler,
-        "clf_scaler": clf_scaler,
-        "km_scaler": km_scaler,
-        "lin_reg": lin_reg,
-        "dt_reg": dt_reg,
-        "log_reg": log_reg,
-        "kmeans": kmeans,
-        "reg_eval": {
-            "y_test": y_test_r,
-            "lin_train_mae": mean_absolute_error(y_train_r, lin_train_pred),
-            "lin_test_mae": mean_absolute_error(y_test_r, lin_test_pred),
-            "lin_train_r2": r2_score(y_train_r, lin_train_pred),
-            "lin_test_r2": r2_score(y_test_r, lin_test_pred),
-            "lin_test_pred": lin_test_pred,
-            "dt_train_mae": mean_absolute_error(y_train_r, dt_train_pred),
-            "dt_test_mae": mean_absolute_error(y_test_r, dt_test_pred),
-            "dt_train_r2": r2_score(y_train_r, dt_train_pred),
-            "dt_test_r2": r2_score(y_test_r, dt_test_pred),
-            "dt_test_pred": dt_test_pred,
-        },
-        "clf_eval": {
-            "y_test": y_test_c,
-            "y_pred": log_pred,
-            "y_proba": log_proba,
-            "accuracy": accuracy_score(y_test_c, log_pred),
-            "conf_matrix": confusion_matrix(y_test_c, log_pred),
-            "report_dict": classification_report(y_test_c, log_pred, output_dict=True, zero_division=0),
-        },
-        "cluster_labels": kmeans.labels_,
+        "scaler": scaler,
+        "classifier_scaler": classifier_scaler,
+        "cluster_scaler": cluster_scaler,
+        "linear": linear,
+        "tree": tree,
+        "forest": forest,
+        "boosted": boosted,
+        "boost_name": boost_name,
+        "classifier": classifier,
+        "clusterer": clusterer,
+        "leaderboard": leaderboard,
+        "test_actual": test_y,
+        "forest_prediction": predictions["Random Forest"],
+        "boost_prediction": predictions[boost_name],
+        "forest_importance": forest_importance,
+        "boost_importance": boost_importance,
+        "classifier_accuracy": accuracy_score(test_cy, classifier_predictions),
+        "classifier_confusion": confusion_matrix(test_cy, classifier_predictions),
+        "cluster_labels": clusterer.labels_,
     }
 
 
-def encode_single_observation(
-    base_price: float,
-    competitor_price: float,
-    inventory_level: int,
-    click_events: int,
-    historical_orders: int,
-    seasonal_index: float,
-    category: str,
-    segment: str,
-    feature_names: list[str],
-) -> pd.DataFrame:
-    """Align a single user input row to the exact training feature columns."""
-    row = {col: 0.0 for col in feature_names}
-    row["base_price"] = base_price
-    row["competitor_price"] = competitor_price
-    row["inventory_level"] = float(inventory_level)
-    row["click_events"] = float(click_events)
-    row["historical_orders"] = float(historical_orders)
-    row["seasonal_index"] = seasonal_index
+def make_observation(
+    base,
+    competitor,
+    inventory,
+    clicks,
+    orders,
+    season,
+    category,
+    segment,
+    feature_names,
+):
+    row = {name: 0.0 for name in feature_names}
+    row.update(
+        {
+            "base_price": base,
+            "competitor_price": competitor,
+            "inventory_level": float(inventory),
+            "click_events": float(clicks),
+            "historical_orders": float(orders),
+            "seasonal_index": season,
+            "price_gap_ratio": competitor / max(base, 1.0),
+            "clicks_per_stock": clicks / max(float(inventory), 1.0),
+            "conversion_rate": orders / max(float(clicks), 1.0),
+        }
+    )
 
-    cat_col = f"product_category_{category}"
-    seg_col = f"customer_segment_{segment}"
-    if cat_col in row:
-        row[cat_col] = 1.0
-    if seg_col in row:
-        row[seg_col] = 1.0
+    category_column = f"product_category_{category}"
+    segment_column = f"customer_segment_{segment}"
+    if category_column in row:
+        row[category_column] = 1.0
+    if segment_column in row:
+        row[segment_column] = 1.0
 
     return pd.DataFrame([row], columns=feature_names)
 
 
-# ---------------------------------------------------------------------------
-# Sidebar Controls
-# ---------------------------------------------------------------------------
-st.sidebar.title("📈 PricePulse Controls")
-st.sidebar.caption("Module 1–3 Dynamic Pricing MVP")
+def recommend_price(
+    ml_price,
+    competitor,
+    base,
+    inventory,
+    spike_risk,
+    ml_weight=0.70,
+):
+    competitor_weight = 1.0 - ml_weight
+    price = ml_weight * ml_price + competitor_weight * competitor
+    notes = [
+        f"Started with {ml_weight:.0%} model / {competitor_weight:.0%} competitor blend: "
+        f"${price:.2f}"
+    ]
 
-uploaded_file = st.sidebar.file_uploader(
-    "Upload E-Commerce CSV (optional)",
+    if inventory < 35:
+        price *= 1.07
+        notes.append("Low stock: added 7%")
+    elif inventory > 250:
+        price *= 0.93
+        notes.append("High stock: removed 7%")
+
+    if spike_risk >= 0.65:
+        price *= 1.06
+        notes.append(f"Flash-sale risk ({spike_risk:.0%}): added 6%")
+
+    floor = max(base * 0.72, competitor * 0.85)
+    ceiling = competitor * 1.18
+    final_price = float(np.clip(price, floor, ceiling))
+    if final_price != price:
+        notes.append(f"Guardrail applied: ${floor:.2f}–${ceiling:.2f}")
+
+    return {
+        "final_price": round(final_price, 2),
+        "floor": round(floor, 2),
+        "ceiling": round(ceiling, 2),
+        "uplift": round((final_price - base) / max(base, 1.0) * 100.0, 2),
+        "notes": notes,
+    }
+
+
+def build_elasticity_curve(base, base_demand, unit_cost, elasticity, inventory_cap):
+    prices = np.linspace(base * 0.70, base * 1.35, 66)
+    demand = base_demand * (prices / base) ** (-elasticity)
+    units = np.minimum(demand, float(inventory_cap))
+    revenue = prices * units
+    profit = (prices - unit_cost) * units
+
+    curve = pd.DataFrame(
+        {
+            "price": np.round(prices, 2),
+            "expected_units": np.round(units, 1),
+            "revenue": np.round(revenue, 2),
+            "profit": np.round(profit, 2),
+        }
+    )
+    revenue_row = curve.loc[curve["revenue"].idxmax()]
+    profit_row = curve.loc[curve["profit"].idxmax()]
+
+    return curve, {
+        "revenue_price": float(revenue_row["price"]),
+        "maximum_revenue": float(revenue_row["revenue"]),
+        "profit_price": float(profit_row["price"]),
+        "maximum_profit": float(profit_row["profit"]),
+    }
+
+
+@st.cache_data
+def make_order_stream(minutes=90, spike_threshold=2.0, seed=7):
+    rng = np.random.default_rng(seed)
+    timestamps = pd.date_range("2026-11-24 10:00:00", periods=minutes, freq="1min")
+
+    time = np.arange(minutes)
+    orders = 18 + 5 * np.sin(time / 12.0) + rng.normal(0, 2.2, minutes)
+    orders[28:35] += np.array([12, 24, 34, 38, 28, 16, 8])
+    orders[64:70] += np.array([15, 30, 42, 35, 22, 10])
+    orders = np.clip(np.round(orders, 0), 3, None)
+
+    stream = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "orders_per_min": orders,
+        }
+    )
+    stream["rolling_5m_orders"] = stream["orders_per_min"].rolling(5, min_periods=1).sum()
+    stream["baseline_mean"] = (
+        stream["rolling_5m_orders"].expanding(min_periods=5).mean().bfill()
+    )
+    stream["baseline_std"] = (
+        stream["rolling_5m_orders"]
+        .expanding(min_periods=5)
+        .std()
+        .fillna(8.0)
+        .clip(lower=6.0)
+    )
+    stream["z_score"] = np.round(
+        (stream["rolling_5m_orders"] - stream["baseline_mean"])
+        / stream["baseline_std"],
+        2,
+    )
+    stream["flash_alert"] = stream["z_score"] >= spike_threshold
+    stream["emergency_multiplier"] = np.where(stream["flash_alert"], 1.08, 1.00)
+    stream["ewma_forecast"] = np.round(
+        stream["rolling_5m_orders"].ewm(span=6).mean().shift(1).bfill(),
+        1,
+    )
+    return stream
+
+
+@st.cache_resource
+def train_pricing_agent(episodes=350, alpha=0.15, gamma=0.90, seed=42):
+    rng = np.random.default_rng(seed)
+    q_table = np.zeros((27, len(RL_ACTIONS)))
+
+    demand_levels = {0: 14.0, 1: 28.0, 2: 48.0}
+    stock_levels = {0: 18.0, 1: 40.0, 2: 85.0}
+    competitor_bias = {0: -0.05, 1: 0.00, 2: 0.06}
+
+    def state_number(demand, inventory, competitor):
+        return demand * 9 + inventory * 3 + competitor
+
+    def take_step(demand, inventory, competitor, action_index):
+        price = 100.0 * (1.0 + RL_ACTIONS[action_index])
+        competitor_price = 100.0 * (1.0 + competitor_bias[competitor])
+        demand = demand_levels[demand] * (price / competitor_price) ** (-1.45)
+        inventory_cap = stock_levels[inventory]
+        sold = min(demand, inventory_cap)
+
+        revenue = price * sold
+        stockout_penalty = max(0.0, demand - inventory_cap) * 35.0
+        excess_penalty = max(0.0, inventory_cap - sold - 30.0) * 12.0
+        return float(revenue - stockout_penalty - excess_penalty)
+
+    learning_rewards = []
+    static_rewards = []
+
+    for episode in range(episodes):
+        epsilon = max(0.05, 0.90 * (0.985 ** episode))
+        episode_reward = 0.0
+        static_reward = 0.0
+
+        demand = int(rng.integers(0, 3))
+        inventory = int(rng.integers(0, 3))
+        competitor = int(rng.integers(0, 3))
+
+        for _ in range(15):
+            state = state_number(demand, inventory, competitor)
+            if rng.random() < epsilon:
+                action = int(rng.integers(0, len(RL_ACTIONS)))
+            else:
+                action = int(np.argmax(q_table[state]))
+
+            reward = take_step(demand, inventory, competitor, action)
+            static = take_step(demand, inventory, competitor, 2)
+
+            next_demand = int(rng.integers(0, 3))
+            next_inventory = int(
+                np.clip(inventory + (1 if action >= 3 else (-1 if action <= 1 else 0)), 0, 2)
+            )
+            next_competitor = int(rng.integers(0, 3))
+            next_state = state_number(next_demand, next_inventory, next_competitor)
+
+            target = reward + gamma * np.max(q_table[next_state])
+            q_table[state, action] += alpha * (target - q_table[state, action])
+
+            episode_reward += reward
+            static_reward += static
+            demand, inventory, competitor = (
+                next_demand,
+                next_inventory,
+                next_competitor,
+            )
+
+        learning_rewards.append(episode_reward)
+        static_rewards.append(static_reward)
+
+    policy = np.zeros((3, 3))
+    for demand in range(3):
+        for inventory in range(3):
+            state = state_number(demand, inventory, 1)
+            action = int(np.argmax(q_table[state]))
+            policy[demand, inventory] = RL_ACTIONS[action] * 100.0
+
+    agent_average = float(np.mean(learning_rewards[-50:]))
+    static_average = float(np.mean(static_rewards[-50:]))
+    uplift = (agent_average - static_average) / max(abs(static_average), 1.0) * 100.0
+
+    return {
+        "q_table": q_table,
+        "learning_rewards": learning_rewards,
+        "static_rewards": static_rewards,
+        "policy": policy,
+        "uplift": round(uplift, 2),
+    }
+
+
+st.sidebar.title("⚡ PricePulse Pro")
+st.sidebar.caption("Dynamic pricing and revenue optimization")
+
+uploaded = st.sidebar.file_uploader(
+    "Upload E-Commerce CSV",
     type=["csv"],
-    help="Leave empty to use the built-in 1,200-row simulated e-commerce pricing dataset.",
+    help="The CSV should include the PricePulse pricing columns.",
+)
+st.sidebar.subheader("Model and blending")
+ml_weight = st.sidebar.slider(
+    "ML vs. Competitor Blend (ML %)",
+    0.40,
+    1.00,
+    0.70,
+    0.05,
+)
+rf_trees = st.sidebar.slider("Random Forest Trees", 50, 250, 120, 10)
+boost_estimators = st.sidebar.slider("Boosting Estimators", 50, 250, 150, 10)
+boost_learning_rate = st.sidebar.slider(
+    "Boosting Learning Rate",
+    0.02,
+    0.25,
+    0.08,
+    0.02,
+)
+cep_threshold = st.sidebar.slider(
+    "Flash-Sale Z-Score Threshold",
+    1.5,
+    3.0,
+    2.0,
+    0.1,
 )
 
-st.sidebar.subheader("Model Hyperparameters")
-test_size = st.sidebar.slider("Test Split (`test_size`)", 0.15, 0.35, 0.20, 0.05)
-tree_max_depth = st.sidebar.slider("Decision Tree `max_depth`", 1, 15, 5, 1)
-log_max_iter = st.sidebar.slider("Logistic Regression `max_iter`", 100, 1000, 500, 100)
-n_clusters = st.sidebar.slider("K-Means `n_clusters`", 2, 6, 4, 1)
-n_init = st.sidebar.slider("K-Means `n_init`", 5, 20, 10, 5)
-
-# Load & clean data
-if uploaded_file is not None:
-    raw_df = pd.read_csv(uploaded_file)
-    required_cols = set(NUMERIC_FEATURES + ["product_category", "region", "customer_segment", "flash_sale_flag", "optimal_price"])
-    if not required_cols.issubset(raw_df.columns):
-        st.sidebar.warning(
-            "Uploaded CSV is missing required PricePulse columns; falling back to the built-in dataset."
-        )
-        raw_df = generate_ecommerce_data()
+if uploaded is not None:
+    try:
+        raw = pd.read_csv(uploaded)
+    except Exception as exc:
+        st.sidebar.error(f"Could not read the CSV: {exc}")
+        raw = make_demo_data()
 else:
-    raw_df = generate_ecommerce_data()
+    raw = make_demo_data()
 
-df, clean_report = clean_dataset(raw_df)
-data_signature = (len(df), round(float(df["optimal_price"].sum()), 2))
-models = train_ml_models(
-    df,
-    data_signature=data_signature,
-    test_size=test_size,
-    tree_max_depth=tree_max_depth,
-    log_max_iter=log_max_iter,
-    n_clusters=n_clusters,
-    n_init=n_init,
+required_columns = set(NUMERIC_FEATURES + [
+    "product_category",
+    "region",
+    "customer_segment",
+    "flash_sale_flag",
+    "optimal_price",
+])
+if not required_columns.issubset(raw.columns):
+    st.sidebar.warning("The uploaded file is missing required columns. Using the demo data.")
+    raw = make_demo_data()
+
+data = prepare_data(raw)
+data_signature = (len(data), round(float(data["optimal_price"].sum()), 2))
+models = train_models(
+    data,
+    data_signature,
+    rf_trees=rf_trees,
+    boost_estimators=boost_estimators,
+    boost_learning_rate=boost_learning_rate,
 )
+order_stream = make_order_stream(spike_threshold=cep_threshold)
+agent = train_pricing_agent()
 
-# ---------------------------------------------------------------------------
-# Main Header & Top KPIs
-# ---------------------------------------------------------------------------
-st.title("PricePulse — Adaptive Dynamic Pricing & Revenue Optimization")
+st.title("PricePulse Pro")
 st.caption(
-    "Internship Minor Project (Module 1–3 MVP) | Python • Pandas • Matplotlib/Seaborn • Scikit-Learn • Streamlit"
+    "Random Forest • gradient boosting • competitor blending • "
+    "elasticity optimization • flash-sale CEP • Q-learning"
 )
 
-kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
-kpi1.metric("Total SKUs Analyzed", f"{len(df):,}")
-kpi2.metric("Total Revenue", f"${df['revenue'].sum():,.0f}")
-kpi3.metric("Avg Optimal Price", f"${df['optimal_price'].mean():.2f}")
-kpi4.metric("Flash Sale / Spike Rate", f"{df['flash_sale_flag'].mean() * 100:.1f}%")
-kpi5.metric("Best Regression MAE", f"${min(models['reg_eval']['lin_test_mae'], models['reg_eval']['dt_test_mae']):.2f}")
+best_model = models["leaderboard"].iloc[0]
+dataset_uplift = (
+    (data["revenue"].sum() - data["static_revenue"].sum())
+    / max(data["static_revenue"].sum(), 1.0)
+    * 100.0
+)
+alert_count = int(order_stream["flash_alert"].sum())
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+metric1, metric2, metric3, metric4, metric5 = st.columns(5)
+metric1.metric(
+    "Best Model MAE",
+    f"${best_model['MAE']:.2f}",
+    "Target < $8" if best_model["MAE"] < 8 else "Needs tuning",
+)
+metric2.metric("Best Model R²", f"{best_model['R2']:.4f}")
+metric3.metric("Revenue Uplift", f"+{dataset_uplift:.1f}%")
+metric4.metric("CEP Alerts", f"{alert_count} windows")
+metric5.metric("RL vs Static", f"{agent['uplift']:+.1f}%")
+
+tabs = st.tabs(
     [
-        "1. Live Price Engine",
-        "2. Data & Cleaning",
-        "3. E-Commerce EDA",
-        "4. Regression Models",
-        "5. Flash Sale Classifier",
-        "6. K-Means Segments",
+        "Live Engine",
+        "Models",
+        "Elasticity",
+        "Demand & CEP",
+        "RL Agent",
+        "Monitoring",
     ]
 )
 
-# ---------------------------------------------------------------------------
-# TAB 1: Live PricePulse Simulator (Real-Time Inference)
-# ---------------------------------------------------------------------------
-with tab1:
-    st.subheader("Real-Time Dynamic Price Recommendation")
+with tabs[0]:
+    st.subheader("Price recommendation")
+
+    left, middle, right = st.columns(3)
+    with left:
+        category = st.selectbox("Product category", CATEGORIES)
+        segment = st.selectbox("Customer segment", SEGMENTS, index=1)
+        engine = st.radio(
+            "Prediction model",
+            [models["boost_name"], "Random Forest"],
+        )
+    with middle:
+        base = st.number_input("Base price ($)", 10.0, 1000.0, 260.0, 5.0)
+        competitor = st.number_input(
+            "Competitor price ($)",
+            10.0,
+            1000.0,
+            275.0,
+            5.0,
+        )
+        season = st.slider("Seasonal index", 0.75, 1.45, 1.20, 0.05)
+    with right:
+        inventory = st.slider("Inventory", 5, 320, 32, 1)
+        clicks = st.slider("Recent clicks", 15, 600, 260, 5)
+        orders = st.slider("Historical orders", 1, 150, 46, 1)
+
+    observation = make_observation(
+        base,
+        competitor,
+        inventory,
+        clicks,
+        orders,
+        season,
+        category,
+        segment,
+        models["feature_names"],
+    )
+    forest_price = float(models["forest"].predict(observation)[0])
+    boost_price = float(models["boosted"].predict(observation)[0])
+    chosen_price = boost_price if engine == models["boost_name"] else forest_price
+
+    scaled_observation = models["classifier_scaler"].transform(observation)
+    spike_risk = float(models["classifier"].predict_proba(scaled_observation)[0, 1])
+    recommendation = recommend_price(
+        chosen_price,
+        competitor,
+        base,
+        inventory,
+        spike_risk,
+        ml_weight,
+    )
+
+    first, second, third, fourth = st.columns(4)
+    first.metric(
+        "Recommended price",
+        f"${recommendation['final_price']:.2f}",
+        f"{recommendation['uplift']:+.1f}% vs base",
+    )
+    second.metric("Boosting prediction", f"${boost_price:.2f}")
+    third.metric("Random forest prediction", f"${forest_price:.2f}")
+    fourth.metric(
+        "Flash-sale risk",
+        f"{spike_risk * 100:.1f}%",
+        "Emergency" if spike_risk >= 0.65 else "Normal",
+    )
+
+    with st.expander("Decision trail", expanded=True):
+        for note in recommendation["notes"]:
+            st.write(f"- {note}")
+
+with tabs[1]:
+    st.subheader("Model comparison")
+    st.dataframe(
+        models["leaderboard"],
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    plot_left, plot_right = st.columns(2)
+    with plot_left:
+        fig, axis = plt.subplots(figsize=(6.4, 4.3))
+        axis.scatter(
+            models["test_actual"],
+            models["boost_prediction"],
+            alpha=0.55,
+            label=models["boost_name"],
+        )
+        axis.scatter(
+            models["test_actual"],
+            models["forest_prediction"],
+            alpha=0.35,
+            label="Random Forest",
+        )
+        low = models["test_actual"].min()
+        high = models["test_actual"].max()
+        axis.plot([low, high], [low, high], "r--", linewidth=1.8, label="Ideal fit")
+        axis.set_title("Actual vs. predicted price")
+        axis.set_xlabel("Actual")
+        axis.set_ylabel("Predicted")
+        axis.legend()
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with plot_right:
+        importances = models["boost_importance"].head(10).reset_index()
+        importances.columns = ["Feature", "Importance"]
+        fig, axis = plt.subplots(figsize=(6.4, 4.3))
+        sns.barplot(
+            data=importances,
+            y="Feature",
+            x="Importance",
+            hue="Feature",
+            legend=False,
+            ax=axis,
+        )
+        axis.set_title(f"Top pricing drivers ({models['boost_name']})")
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+with tabs[2]:
+    st.subheader("Revenue and profit optimizer")
+
+    controls = st.columns(4)
+    elastic_category = controls[0].selectbox(
+        "Category",
+        CATEGORIES,
+        index=0,
+        key="elastic_category",
+    )
+    reference_price = controls[1].number_input(
+        "Reference price ($)",
+        20.0,
+        800.0,
+        200.0,
+        10.0,
+    )
+    unit_cost = controls[2].number_input("Unit cost ($)", 10.0, 600.0, 115.0, 5.0)
+    inventory_cap = controls[3].slider("Inventory cap", 20, 400, 140, 10)
+    elasticity = st.slider(
+        "Price elasticity (absolute value)",
+        0.50,
+        2.50,
+        float(ELASTICITY[elastic_category]),
+        0.05,
+    )
+
+    curve, optimum = build_elasticity_curve(
+        reference_price,
+        120.0,
+        unit_cost,
+        elasticity,
+        inventory_cap,
+    )
+
+    values = st.columns(4)
+    values[0].metric("Revenue price", f"${optimum['revenue_price']:.2f}")
+    values[1].metric("Maximum revenue", f"${optimum['maximum_revenue']:,.0f}")
+    values[2].metric("Profit price", f"${optimum['profit_price']:.2f}")
+    values[3].metric("Maximum profit", f"${optimum['maximum_profit']:,.0f}")
+
+    fig, axis = plt.subplots(figsize=(10.5, 4.3))
+    axis.plot(curve["price"], curve["revenue"], linewidth=2.4, label="Revenue")
+    axis.plot(
+        curve["price"],
+        curve["profit"],
+        linewidth=2.4,
+        linestyle="--",
+        label="Profit",
+    )
+    axis.axvline(
+        optimum["revenue_price"],
+        color="tab:blue",
+        linestyle=":",
+        label="Revenue optimum",
+    )
+    axis.axvline(
+        optimum["profit_price"],
+        color="tab:orange",
+        linestyle=":",
+        label="Profit optimum",
+    )
+    axis.set_title("Price response curve")
+    axis.set_xlabel("Candidate price ($)")
+    axis.set_ylabel("Projected dollars ($)")
+    axis.legend()
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
+
+with tabs[3]:
+    st.subheader("Rolling demand and flash-sale detection")
     st.write(
-        "Adjust SKU signals below to generate an instant price recommendation using our trained "
-        "Scikit-Learn models plus Module 1 inventory, flash-sale, and competitor guardrails."
+        "The stream uses 5-minute rolling windows with a 1-minute slide. "
+        "A Z-score above the threshold marks a possible flash-sale spike."
     )
 
-    col_in1, col_in2, col_in3 = st.columns(3)
-    with col_in1:
-        sim_category = st.selectbox("Product Category", PRODUCT_CATEGORIES, index=0)
-        sim_segment = st.selectbox("Customer Segment", CUSTOMER_SEGMENTS, index=1)
-        sim_model_choice = st.radio(
-            "Primary Price Model",
-            ["Linear Regression", "Decision Tree Regression"],
-            horizontal=True,
-        )
-    with col_in2:
-        sim_base_price = st.number_input("Base Price ($)", min_value=10.0, max_value=1000.0, value=250.0, step=5.0)
-        sim_comp_price = st.number_input("Competitor Price ($)", min_value=10.0, max_value=1000.0, value=260.0, step=5.0)
-        sim_seasonal = st.slider("Seasonal Demand Index", 0.75, 1.45, 1.15, 0.05)
-    with col_in3:
-        sim_inventory = st.slider("Inventory Level (Units)", 5, 320, 45, 5)
-        sim_clicks = st.slider("Recent Click Events", 15, 600, 240, 5)
-        sim_orders = st.slider("Historical Orders", 1, 150, 42, 1)
+    fig, axis = plt.subplots(figsize=(11, 4.4))
+    axis.plot(
+        order_stream["timestamp"],
+        order_stream["rolling_5m_orders"],
+        label="5-minute orders",
+        linewidth=2.2,
+    )
+    axis.plot(
+        order_stream["timestamp"],
+        order_stream["ewma_forecast"],
+        label="EWMA forecast",
+        linestyle="--",
+        linewidth=1.8,
+    )
+    spikes = order_stream[order_stream["flash_alert"]]
+    axis.scatter(
+        spikes["timestamp"],
+        spikes["rolling_5m_orders"],
+        color="crimson",
+        s=55,
+        zorder=5,
+        label="CEP alert",
+    )
+    axis.set_title("Order stream")
+    axis.set_xlabel("Timestamp")
+    axis.set_ylabel("Orders in window")
+    axis.legend()
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-    obs_df = encode_single_observation(
-        base_price=sim_base_price,
-        competitor_price=sim_comp_price,
-        inventory_level=sim_inventory,
-        click_events=sim_clicks,
-        historical_orders=sim_orders,
-        seasonal_index=sim_seasonal,
-        category=sim_category,
-        segment=sim_segment,
-        feature_names=models["feature_names"],
+    st.markdown("#### Recent alerts")
+    st.dataframe(
+        spikes[
+            [
+                "timestamp",
+                "orders_per_min",
+                "rolling_5m_orders",
+                "z_score",
+                "emergency_multiplier",
+            ]
+        ].tail(10),
+        use_container_width=True,
+        hide_index=True,
     )
 
-    # Predictions across all 4 models
-    lin_price_pred = float(models["lin_reg"].predict(models["reg_scaler"].transform(obs_df))[0])
-    dt_price_pred = float(models["dt_reg"].predict(obs_df)[0])
-    chosen_ml_price = lin_price_pred if sim_model_choice == "Linear Regression" else dt_price_pred
-
-    flash_prob = float(models["log_reg"].predict_proba(models["clf_scaler"].transform(obs_df))[0, 1])
-
-    km_input = pd.DataFrame(
-        [[sim_base_price, sim_inventory, sim_clicks, sim_orders, sim_seasonal]],
-        columns=models["cluster_features"],
-    )
-    assigned_cluster = int(models["kmeans"].predict(models["km_scaler"].transform(km_input))[0])
-
-    rule_result = apply_pricing_rules(
-        ml_price=chosen_ml_price,
-        base_price=sim_base_price,
-        competitor_price=sim_comp_price,
-        inventory_level=sim_inventory,
-        flash_sale_prob=flash_prob,
+with tabs[4]:
+    st.subheader("Q-learning pricing agent")
+    st.write(
+        "The agent compares five price adjustments while balancing revenue, "
+        "stockouts, and excess inventory."
     )
 
-    st.markdown("#### PricePulse Recommendation")
-    res1, res2, res3, res4 = st.columns(4)
-    res1.metric(
-        "Recommended Dynamic Price",
-        f"${rule_result['final_price']:.2f}",
-        delta=f"{rule_result['uplift_pct']:+.1f}% vs Base",
+    rl_plot, policy_plot = st.columns(2)
+    with rl_plot:
+        agent_average = pd.Series(agent["learning_rewards"]).rolling(15).mean()
+        static_average = pd.Series(agent["static_rewards"]).rolling(15).mean()
+        fig, axis = plt.subplots(figsize=(6.4, 4.2))
+        axis.plot(agent_average, label="Q-learning", linewidth=2.2)
+        axis.plot(
+            static_average,
+            label="Static price",
+            linestyle="--",
+            linewidth=1.8,
+        )
+        axis.set_title("Learning curve")
+        axis.set_xlabel("Episode")
+        axis.set_ylabel("Reward")
+        axis.legend()
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with policy_plot:
+        fig, axis = plt.subplots(figsize=(6.4, 4.2))
+        sns.heatmap(
+            agent["policy"],
+            annot=True,
+            fmt="+.0f",
+            cmap="RdYlGn",
+            center=0,
+            xticklabels=["Low", "Medium", "High"],
+            yticklabels=["Low", "Medium", "High"],
+            ax=axis,
+        )
+        axis.set_title("Learned policy (% adjustment)")
+        axis.set_xlabel("Inventory")
+        axis.set_ylabel("Demand")
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+
+    demand_control, inventory_control, competitor_control = st.columns(3)
+    demand_name = demand_control.selectbox(
+        "Demand",
+        ["Low", "Medium", "High"],
+        index=2,
     )
-    res2.metric("Raw ML Price Prediction", f"${chosen_ml_price:.2f}", help=f"Linear: ${lin_price_pred:.2f} | Tree: ${dt_price_pred:.2f}")
-    res3.metric(
-        "Flash Sale / Spike Probability",
-        f"{flash_prob * 100:.1f}%",
-        delta="Alert" if flash_prob >= 0.65 else "Normal",
-        delta_color="inverse" if flash_prob >= 0.65 else "normal",
+    inventory_name = inventory_control.selectbox(
+        "Inventory",
+        ["Low", "Medium", "High"],
+        index=0,
     )
-    res4.metric("Assigned SKU Segment", f"Cluster {assigned_cluster}")
-
-    if flash_prob >= 0.65:
-        st.warning(
-            f"Flash-sale / stockout spike detected ({flash_prob:.0%} probability). "
-            "Emergency pricing multiplier has been applied to protect margin and inventory."
-        )
-    else:
-        st.success("Pricing is within normal operating bounds and competitor guardrails.")
-
-    with st.expander("View Pricing Rule Breakdown", expanded=True):
-        for r in rule_result["reasons"]:
-            st.write(f"- {r}")
-        st.caption(
-            f"Guardrail range: ${rule_result['lower_bound']:.2f} – ${rule_result['upper_bound']:.2f} | "
-            f"Linear Regression raw: ${lin_price_pred:.2f} | Decision Tree raw: ${dt_price_pred:.2f}"
-        )
-
-# ---------------------------------------------------------------------------
-# TAB 2: Data Handling, Cleaning & Filtering (Module 2)
-# ---------------------------------------------------------------------------
-with tab2:
-    st.subheader("Data Cleaning, Filtering & Descriptive Statistics")
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Rows × Columns", f"{df.shape[0]:,} × {df.shape[1]}")
-    c2.metric("Missing Values Before Cleaning", clean_report["total_missing_before"])
-    c3.metric("Missing Values After Cleaning", clean_report["total_missing_after"])
-
-    if clean_report["missing_by_column"]:
-        st.info(
-            "Imputed missing values (median for numeric, mode for categorical): "
-            + ", ".join(f"`{col}` ({cnt})" for col, cnt in clean_report["missing_by_column"].items())
-        )
-
-    f1, f2, f3 = st.columns(3)
-    selected_cats = f1.multiselect("Filter by Category", sorted(df["product_category"].unique()), default=sorted(df["product_category"].unique()))
-    selected_regions = f2.multiselect("Filter by Region", sorted(df["region"].unique()), default=sorted(df["region"].unique()))
-    sort_col = f3.selectbox("Sort Table By", ["revenue", "optimal_price", "click_events", "inventory_level", "profit_margin_pct"])
-
-    filtered_df = df[
-        df["product_category"].isin(selected_cats) & df["region"].isin(selected_regions)
-    ].sort_values(by=sort_col, ascending=False)
-
-    st.dataframe(filtered_df.head(50), use_container_width=True)
-
-    st.markdown("#### Descriptive Statistics (`df.describe()`)")
-    st.dataframe(filtered_df[NUMERIC_FEATURES + ["optimal_price", "revenue", "profit_margin_pct"]].describe().round(2), use_container_width=True)
-
-# ---------------------------------------------------------------------------
-# TAB 3: Exploratory Data Analysis & Business Insights (Module 2)
-# ---------------------------------------------------------------------------
-with tab3:
-    st.subheader("E-Commerce Sales, Demand & Pricing EDA")
-
-    eda_col1, eda_col2 = st.columns(2)
-
-    with eda_col1:
-        cat_summary = (
-            df.groupby("product_category", as_index=False)
-            .agg(total_revenue=("revenue", "sum"), avg_margin=("profit_margin_pct", "mean"))
-            .sort_values("total_revenue", ascending=False)
-        )
-        fig1, ax1 = plt.subplots(figsize=(6.5, 4.2))
-        sns.barplot(data=cat_summary, x="product_category", y="total_revenue", hue="product_category", legend=False, ax=ax1)
-        ax1.set_title("Total Revenue by Product Category")
-        ax1.set_xlabel("Category")
-        ax1.set_ylabel("Total Revenue ($)")
-        ax1.tick_params(axis="x", rotation=20)
-        fig1.tight_layout()
-        st.pyplot(fig1)
-        plt.close(fig1)
-
-    with eda_col2:
-        reg_summary = (
-            df.groupby("region", as_index=False)
-            .agg(total_revenue=("revenue", "sum"), avg_orders=("historical_orders", "mean"))
-            .sort_values("total_revenue", ascending=False)
-        )
-        fig2, ax2 = plt.subplots(figsize=(6.5, 4.2))
-        sns.barplot(data=reg_summary, x="region", y="total_revenue", hue="region", legend=False, ax=ax2)
-        ax2.set_title("Regional Sales Performance")
-        ax2.set_xlabel("Region")
-        ax2.set_ylabel("Total Revenue ($)")
-        fig2.tight_layout()
-        st.pyplot(fig2)
-        plt.close(fig2)
-
-    eda_col3, eda_col4 = st.columns(2)
-
-    with eda_col3:
-        fig3, ax3 = plt.subplots(figsize=(6.5, 4.2))
-        sns.scatterplot(
-            data=df.sample(min(400, len(df)), random_state=42),
-            x="competitor_price",
-            y="optimal_price",
-            hue="customer_segment",
-            alpha=0.7,
-            ax=ax3,
-        )
-        ax3.set_title("Competitor Price vs. Optimal Dynamic Price")
-        ax3.set_xlabel("Competitor Price ($)")
-        ax3.set_ylabel("Optimal Price ($)")
-        fig3.tight_layout()
-        st.pyplot(fig3)
-        plt.close(fig3)
-
-    with eda_col4:
-        corr_cols = NUMERIC_FEATURES + ["optimal_price", "flash_sale_flag"]
-        fig4, ax4 = plt.subplots(figsize=(6.5, 4.2))
-        sns.heatmap(df[corr_cols].corr(), annot=True, fmt=".2f", cmap="coolwarm", center=0, ax=ax4, annot_kws={"size": 8})
-        ax4.set_title("Pricing Signal Correlation Heatmap")
-        fig4.tight_layout()
-        st.pyplot(fig4)
-        plt.close(fig4)
-
-# ---------------------------------------------------------------------------
-# TAB 4: Regression Models (Linear & Decision Tree — Module 3)
-# ---------------------------------------------------------------------------
-with tab4:
-    st.subheader("Optimal Price Prediction: Linear vs. Decision Tree Regression")
-
-    reg_eval = models["reg_eval"]
-    comp_df = pd.DataFrame(
-        {
-            "Model": ["Linear Regression (StandardScaler)", f"Decision Tree Regressor (max_depth={tree_max_depth})"],
-            "Train MAE ($)": [round(reg_eval["lin_train_mae"], 2), round(reg_eval["dt_train_mae"], 2)],
-            "Test MAE ($)": [round(reg_eval["lin_test_mae"], 2), round(reg_eval["dt_test_mae"], 2)],
-            "Train R²": [round(reg_eval["lin_train_r2"], 4), round(reg_eval["dt_train_r2"], 4)],
-            "Test R²": [round(reg_eval["lin_test_r2"], 4), round(reg_eval["dt_test_r2"], 4)],
-        }
+    competitor_name = competitor_control.selectbox(
+        "Competitor position",
+        ["Undercutting (-5%)", "Parity (0%)", "Higher (+6%)"],
+        index=1,
     )
-    st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
-    if reg_eval["dt_train_r2"] - reg_eval["dt_test_r2"] > 0.08:
-        st.info(
-            "Overfitting check: Decision Tree Train R² is noticeably higher than Test R². "
-            "Try lowering `max_depth` in the sidebar to improve generalization."
+    demand_index = ["Low", "Medium", "High"].index(demand_name)
+    inventory_index = ["Low", "Medium", "High"].index(inventory_name)
+    competitor_index = [
+        "Undercutting (-5%)",
+        "Parity (0%)",
+        "Higher (+6%)",
+    ].index(competitor_name)
+    state = demand_index * 9 + inventory_index * 3 + competitor_index
+    action = int(np.argmax(agent["q_table"][state]))
+    st.success(
+        f"Recommended adjustment: **{RL_ACTION_NAMES[action]}** "
+        f"for {demand_name.lower()} demand, {inventory_name.lower()} stock."
+    )
+
+with tabs[5]:
+    st.subheader("Production alerts and SKU segments")
+
+    monitored = data.copy()
+    monitored["cluster"] = models["cluster_labels"]
+    monitored["price_vs_competitor_pct"] = np.round(
+        (
+            (monitored["optimal_price"] - monitored["competitor_price"])
+            / monitored["competitor_price"].clip(lower=1.0)
+        )
+        * 100.0,
+        1,
+    )
+
+    monitored["alert_status"] = np.where(
+        (monitored["inventory_level"] < 35)
+        & (monitored["flash_sale_flag"] == 1),
+        "Stockout + flash-sale spike",
+        np.where(
+            monitored["price_vs_competitor_pct"] > 12.0,
+            "Above competitor by more than 12%",
+            np.where(
+                monitored["inventory_level"] > 260,
+                "Excess inventory",
+                "OK",
+            ),
+        ),
+    )
+
+    alert_counts = (
+        monitored["alert_status"]
+        .value_counts()
+        .rename_axis("Alert")
+        .reset_index(name="SKU count")
+    )
+
+    alerts_column, details_column = st.columns([1, 2])
+    with alerts_column:
+        st.markdown("#### Active alerts")
+        st.dataframe(
+            alert_counts,
+            use_container_width=True,
+            hide_index=True,
         )
 
-    rcol1, rcol2 = st.columns(2)
-    with rcol1:
-        fig_lr, ax_lr = plt.subplots(figsize=(6.2, 4.2))
-        ax_lr.scatter(reg_eval["y_test"], reg_eval["lin_test_pred"], alpha=0.55, label="Predictions")
-        min_v, max_v = reg_eval["y_test"].min(), reg_eval["y_test"].max()
-        ax_lr.plot([min_v, max_v], [min_v, max_v], "r--", linewidth=2, label="Ideal Fit (y = x)")
-        ax_lr.set_title("Linear Regression: Actual vs. Predicted Price")
-        ax_lr.set_xlabel("Actual Optimal Price ($)")
-        ax_lr.set_ylabel("Predicted Optimal Price ($)")
-        ax_lr.legend()
-        fig_lr.tight_layout()
-        st.pyplot(fig_lr)
-        plt.close(fig_lr)
-
-    with rcol2:
-        coef_df = pd.DataFrame(
-            {
-                "Feature": models["feature_names"],
-                "Slope (Coefficient)": np.round(models["lin_reg"].coef_, 3),
-            }
-        ).sort_values("Slope (Coefficient)", key=abs, ascending=False)
-        st.markdown(f"**Linear Regression Intercept:** `${models['lin_reg'].intercept_:.2f}`")
-        st.dataframe(coef_df, use_container_width=True, hide_index=True)
-
-    st.markdown("#### Decision Tree Visualization (`plot_tree`, top 3 levels)")
-    fig_tree, ax_tree = plt.subplots(figsize=(14, 5.2))
-    plot_tree(
-        models["dt_reg"],
-        feature_names=models["feature_names"],
-        filled=True,
-        rounded=True,
-        max_depth=min(tree_max_depth, 3),
-        fontsize=8,
-        ax=ax_tree,
-    )
-    fig_tree.tight_layout()
-    st.pyplot(fig_tree)
-    plt.close(fig_tree)
-
-# ---------------------------------------------------------------------------
-# TAB 5: Classification Model (Logistic Regression — Module 3)
-# ---------------------------------------------------------------------------
-with tab5:
-    st.subheader("Flash Sale & Stockout Spike Detection (Logistic Regression)")
-
-    clf_eval = models["clf_eval"]
-    st.metric("Test Accuracy (`accuracy_score`)", f"{clf_eval['accuracy'] * 100:.2f}%")
-
-    ccol1, ccol2 = st.columns(2)
-    with ccol1:
-        fig_cm, ax_cm = plt.subplots(figsize=(5.5, 4.2))
-        disp = ConfusionMatrixDisplay(
-            confusion_matrix=clf_eval["conf_matrix"],
-            display_labels=["Normal (0)", "Flash Spike (1)"],
+        fig, axis = plt.subplots(figsize=(4.8, 3.8))
+        ConfusionMatrixDisplay(
+            models["classifier_confusion"],
+            display_labels=["Normal", "Flash spike"],
+        ).plot(ax=axis, cmap="Blues", colorbar=False)
+        axis.set_title(
+            f"Spike classifier ({models['classifier_accuracy'] * 100:.1f}% accuracy)"
         )
-        disp.plot(ax=ax_cm, cmap="Blues", colorbar=False)
-        ax_cm.set_title("Confusion Matrix")
-        fig_cm.tight_layout()
-        st.pyplot(fig_cm)
-        plt.close(fig_cm)
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
 
-    with ccol2:
-        st.markdown("#### Classification Report")
-        report_df = pd.DataFrame(clf_eval["report_dict"]).T.round(3)
-        st.dataframe(report_df, use_container_width=True)
+    with details_column:
+        st.markdown("#### SKUs needing attention")
+        flagged = monitored[monitored["alert_status"] != "OK"][
+            [
+                "sku_id",
+                "product_category",
+                "base_price",
+                "competitor_price",
+                "optimal_price",
+                "inventory_level",
+                "price_vs_competitor_pct",
+                "alert_status",
+            ]
+        ].head(20)
+        st.dataframe(flagged, use_container_width=True, hide_index=True)
 
-    st.markdown("#### Sample Predicted Class Probabilities (`predict_proba()`)")
-    prob_preview = pd.DataFrame(
-        {
-            "Actual Flag": clf_eval["y_test"].values[:12],
-            "Predicted Flag": clf_eval["y_pred"][:12],
-            "Spike Probability": np.round(clf_eval["y_proba"][:12], 3),
-        }
-    )
-    st.dataframe(prob_preview, use_container_width=True, hide_index=True)
-
-# ---------------------------------------------------------------------------
-# TAB 6: Unsupervised Segmentation (K-Means Clustering — Module 3)
-# ---------------------------------------------------------------------------
-with tab6:
-    st.subheader("SKU & Demand Tier Segmentation (K-Means Clustering)")
-
-    clustered_df = df.copy()
-    clustered_df["cluster"] = models["cluster_labels"]
-
-    cluster_profile = (
-        clustered_df.groupby("cluster")[
-            ["base_price", "optimal_price", "inventory_level", "click_events", "historical_orders", "revenue"]
-        ]
-        .mean()
-        .round(2)
-    )
-    cluster_profile["sku_count"] = clustered_df.groupby("cluster").size()
-    st.markdown("#### Cluster Profiles (`groupby('cluster').mean()`)")
-    st.dataframe(cluster_profile, use_container_width=True)
-
-    kcol1, kcol2 = st.columns(2)
-    with kcol1:
-        fig_km1, ax_km1 = plt.subplots(figsize=(6.2, 4.2))
-        sns.scatterplot(
-            data=clustered_df.sample(min(500, len(clustered_df)), random_state=42),
-            x="click_events",
-            y="inventory_level",
-            hue="cluster",
-            palette="tab10",
-            alpha=0.75,
-            ax=ax_km1,
+        st.markdown("#### K-means segment summary")
+        segment_summary = (
+            monitored
+            .groupby("cluster")[
+                [
+                    "base_price",
+                    "optimal_price",
+                    "inventory_level",
+                    "click_events",
+                    "revenue",
+                ]
+            ]
+            .mean()
+            .round(2)
         )
-        ax_km1.set_title("Clusters: Click Events vs. Inventory Level")
-        ax_km1.set_xlabel("Click Events")
-        ax_km1.set_ylabel("Inventory Level (Units)")
-        fig_km1.tight_layout()
-        st.pyplot(fig_km1)
-        plt.close(fig_km1)
-
-    with kcol2:
-        fig_km2, ax_km2 = plt.subplots(figsize=(6.2, 4.2))
-        sns.boxplot(data=clustered_df, x="cluster", y="optimal_price", hue="cluster", legend=False, palette="tab10", ax=ax_km2)
-        ax_km2.set_title("Optimal Price Distribution Across Clusters")
-        ax_km2.set_xlabel("Cluster ID")
-        ax_km2.set_ylabel("Optimal Price ($)")
-        fig_km2.tight_layout()
-        st.pyplot(fig_km2)
-        plt.close(fig_km2)
+        segment_summary["sku_count"] = monitored.groupby("cluster").size()
+        st.dataframe(segment_summary, use_container_width=True)
