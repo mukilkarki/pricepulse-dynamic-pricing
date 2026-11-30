@@ -80,8 +80,8 @@ Exact column names and availability may vary depending on the workflow used.
 Clone the repository and move into the project folder:
 
 ```bash
-git clone <your-repository-url>
-cd <your-project-folder>
+git clone https://github.com/mukilkarki/pricepulse-dynamic-pricing
+cd pricepulse-dynamic-pricing
 ```
 
 Create and activate a virtual environment:
@@ -122,10 +122,10 @@ If no CSV is uploaded, PricePulse Pro uses the built-in sample dataset.
 
 ## Deploying to Streamlit Community Cloud
 
-1. Add `app_advanced.py` and `requirements_advanced.txt` to a GitHub repository.
-2. Rename `requirements_advanced.txt` to `requirements.txt` if it is placed in the repository root.
+1. Add `app.py` and `requirements.txt` to a GitHub repository.
+2. `requirements.txt` if it is placed in the repository root.
 3. Create a new app in Streamlit Community Cloud.
-4. Set `app_advanced.py` as the main file.
+4. Set `app.py` as the main file.
 5. Deploy the application.
 
 For a simpler setup, you can also rename `app_advanced.py` to `app.py` and use `app.py` as the main file.
@@ -133,9 +133,9 @@ For a simpler setup, you can also rename `app_advanced.py` to `app.py` and use `
 ## Project Structure
 
 ```text
-app_advanced.py               # Streamlit application
-requirements_advanced.txt     # Python dependencies
-pricepulse_sample_dataset.csv # Optional/sample CSV data
+app.py               # Streamlit application
+requirements.txt     # Python dependencies
+ecommerce_sales_dataset.csv # Optional/sample CSV data
 ```
 
 ## Notes
