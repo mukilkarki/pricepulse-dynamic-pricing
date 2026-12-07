@@ -99,13 +99,13 @@ source .venv/bin/activate
 Install the dependencies:
 
 ```bash
-pip install -r requirements_advanced.txt
+pip install -r requirements.txt
 ```
 
 Start the Streamlit app:
 
 ```bash
-streamlit run app_advanced.py
+streamlit run app.py
 ```
 
 Open the local URL shown in your terminal, usually `http://localhost:8501`.
@@ -127,8 +127,6 @@ If no CSV is uploaded, PricePulse Pro uses the built-in sample dataset.
 3. Create a new app in Streamlit Community Cloud.
 4. Set `app.py` as the main file.
 5. Deploy the application.
-
-For a simpler setup, you can also rename `app_advanced.py` to `app.py` and use `app.py` as the main file.
 
 ## Project Structure
 
